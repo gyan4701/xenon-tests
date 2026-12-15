@@ -248,7 +248,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     }
     await pass.fill(CFG.sf.password);
     await sf.getByRole('button', { name: /^Log In/ }).first().click();
-    await sf.waitForURL(/lightning\.force\.com\/lightning\//, { timeout: 60000 });
+    await sf.waitForURL(/lightning\.force\.com\/lightning\//, { timeout: 60000, waitUntil: 'commit' });
     await expect(sf.getByRole('button', { name: 'App Launcher' })).toBeVisible({ timeout: 60000 });
     await snap(sf, '01-salesforce-home');
   });
@@ -283,7 +283,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     note('Account has no Payment Terms or Currency field on its layout (records default to USD).');
     await form.getByRole('button', { name: 'Save', exact: true }).click();
     console.log(await sfToast(sf, new RegExp(`Account "${DATA.account}" was created`)));
-    await sf.waitForURL(/\/Account\/001\w+\/view/, { timeout: 30000 });
+    await sf.waitForURL(/\/Account\/001\w+\/view/, { timeout: 30000, waitUntil: 'commit' });
     rec.accountUrl = sf.url();
     rec.accountId = rec.accountUrl.match(/001\w{15}/)[0];
     await snap(sf, '03-account-created');
@@ -308,7 +308,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     console.log(await sfToast(sf, new RegExp(`Opportunity "${DATA.opportunity}" was created`)));
     const link = (await sfRelatedCard(sf, 'Opportunities')).getByRole('link', { name: DATA.opportunity });
     await link.click({ timeout: 30000 });
-    await sf.waitForURL(/\/Opportunity\/006\w+\/view/, { timeout: 30000 });
+    await sf.waitForURL(/\/Opportunity\/006\w+\/view/, { timeout: 30000, waitUntil: 'commit' });
     rec.oppUrl = sf.url();
     await expect(sf.getByRole('listbox', { name: 'Path Options' }).getByRole('option', { name: stage })).toHaveAttribute('aria-selected', 'true', { timeout: 30000 });
     await snap(sf, '04-opportunity-created');
@@ -326,7 +326,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     await sf.getByRole('option', { name: new RegExp(`^${DATA.opportunity} `) }).first().click({ timeout: 20000 });
     await form.getByRole('button', { name: 'Save', exact: true }).click();
     console.log(await sfToast(sf, new RegExp(`Quote "${DATA.quote}" was created`)));
-    await sf.waitForURL(/\/Quote\/0Q0\w+\/view/, { timeout: 30000 });
+    await sf.waitForURL(/\/Quote\/0Q0\w+\/view/, { timeout: 30000, waitUntil: 'commit' });
     rec.quoteUrl = sf.url();
 
     await sfOpen(sf, (await sfRelatedCard(sf, 'Quote Line Items')).getByRole('button', { name: 'Add Products' }), sf.getByRole('dialog', { name: /Choose Price Book|Add Products/ }));
@@ -380,7 +380,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     console.log(`Salesforce Order Number: ${rec.orderNumber}`);
 
     await (await sfRelatedCard(sf, 'Orders')).getByRole('link', { name: rec.orderNumber }).click({ timeout: 30000 });
-    await sf.waitForURL(/\/Order\/801\w+\/view/, { timeout: 30000 });
+    await sf.waitForURL(/\/Order\/801\w+\/view/, { timeout: 30000, waitUntil: 'commit' });
     rec.orderUrl = sf.url();
     await sfOpen(sf, (await sfRelatedCard(sf, 'Order Products')).getByRole('button', { name: 'Add Products' }), sf.getByRole('dialog', { name: /Choose Price Book|Add Products/ }));
     await sfAddProduct(sf);
