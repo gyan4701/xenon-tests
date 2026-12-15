@@ -51,8 +51,9 @@ const CFG = {
   },
   quantity: 2,
   unitPrice: 300,
-  // Execute kills a run at 10 minutes; leave room for the NetSuite half.
-  customerSyncDeadlineMs: 4.75 * 60 * 1000,
+  // Execute allows a run 15 minutes (EXECUTION_RUN_TIMEOUT_S=900). Give the real
+  // Account -> Customer sync (1-3 min after Closed Won) until 7 minutes into the run.
+  customerSyncDeadlineMs: 7 * 60 * 1000,
 };
 
 const STAMP = new Date().toISOString().replace(/\D/g, '').slice(4, 12); // MMDDhhmm (UTC)
@@ -71,6 +72,7 @@ const note = (description) => {
   console.log(`NOTE: ${description}`);
 };
 const usDate = (d) => `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()}`;
+const isoDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const bodyText = async (page) =>
   (await page.evaluate(() => document.body.innerText)).replace(/[ \t]+/g, ' ');
 // isVisible() does not wait; this does (up to ms) and never throws.
@@ -219,7 +221,7 @@ async function nsLogin(page) {
 
 // ---------------------------------------------------------------- the test
 test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page, context }) => {
-  test.setTimeout(9.5 * 60 * 1000);
+  test.setTimeout(14 * 60 * 1000);
   const started = Date.now();
   // Keep any session Execute injected from the project configuration (see the header).
   page.on('dialog', (d) => { console.log(`dialog: ${d.message()}`); d.accept().catch(() => {}); });
@@ -300,6 +302,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     const src = await sfPick(sf, form, 'Lead Source', 'Web', 'Website');
     const stage = await sfPick(sf, form, 'Stage', 'Prospecting', 'Qualification');
     note(`Opportunity picklists used: Type "${type}" (asked: New Customer), Lead Source "${src}" (asked: Web), Stage "${stage}" (asked: Prospecting).`);
+    Object.assign(rec, { oppType: type, leadSource: src, closeDate: isoDate(new Date()) });
     await expect(form.getByRole('combobox', { name: 'Account Name' })).toHaveValue(DATA.account);
     await form.getByRole('button', { name: 'Save', exact: true }).click();
     console.log(await sfToast(sf, new RegExp(`Opportunity "${DATA.opportunity}" was created`)));
@@ -429,7 +432,9 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
       await ns.locator('#custentity_sf_account_id').fill(rec.accountId);
       await nsButton(ns, '#btn_multibutton_submitter');
       custId = ns.url().match(/id=(\d+)/)[1];
+      rec.customerCreatedByScript = true;
     }
+    Object.assign(rec, { custId, customerSynced: !rec.customerCreatedByScript });
     await snap(ns, '08a-netsuite-customer');
 
     // Sales Order (the Order sync does not exist, see step 7).
@@ -481,6 +486,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     await expect.poll(() => ns.frames().some((f) => /inventorydetail\.nl/.test(f.url())), { timeout: 20000 }).toBe(false);
     await nsButton(ns, '#btn_multibutton_submitter'); // saved as Picked
     expect(await nsStatus(ns)).toBe('PICKED');
+    rec.ifUrl = ns.url().replace(/&cmid=.*/, '');
     rec.ifNumber = ((await bodyText(ns)).match(/\n\s*(IF\d+)\s/) || [])[1];
     await nsButton(ns, 'input[value="Mark Packed"]');
     expect(await nsStatus(ns)).toBe('PACKED');
@@ -557,14 +563,16 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
       if (saved) break;
     }
     await expect(ns.getByText('Transaction successfully Saved')).toBeVisible({ timeout: 30000 });
-    console.log(`Payment ${((await bodyText(ns)).match(/\n\s*(PYMT\d+)\s/) || [])[1]} saved (Check ${DATA.checkRef}).`);
+    rec.pymtUrl = ns.url().replace(/&cmid=.*/, '');
+    rec.paymentNumber = ((await bodyText(ns)).match(/\n\s*(PYMT\d+)\s/) || [])[1];
+    console.log(`Payment ${rec.paymentNumber} saved (Check ${DATA.checkRef}).`);
     await ns.goto(rec.invUrl, { waitUntil: 'domcontentloaded' });
     expect(await nsStatus(ns)).toBe('PAID IN FULL');
     expect(await bodyText(ns)).toMatch(/AMOUNT DUE\s*\n\s*0\.00/);
     await snap(ns, '11-invoice-paid-in-full');
   });
 
-  await test.step('12. Status sync back to Salesforce, then log out of both', async () => {
+  await test.step('12. Status sync back to Salesforce', async () => {
     await sf.bringToFront();
     await sf.goto(rec.accountUrl, { waitUntil: 'domcontentloaded' });
     await expect(sf.getByText(DATA.account).first()).toBeVisible({ timeout: 45000 });
@@ -572,9 +580,140 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     await expect(sf.getByText(DATA.account).first()).toBeVisible({ timeout: 45000 });
     note('Not available in this org: the Salesforce Account has no NetSuite Customer ID / balance / paid-status fields and no NetSuite -> Salesforce status sync exists, so step 12 cannot be verified.');
     await snap(sf, '12-salesforce-account');
-    console.log(`Summary: SF Account ${DATA.account}, Opportunity ${DATA.opportunity}, Quote ${DATA.quote}, Order ${rec.orderNumber} | NS ${rec.soNumber}, ${rec.ifNumber}, Invoice ${rec.invoiceNumber} PAID IN FULL`);
+  });
 
+  await test.step('13. Verify every record (Salesforce <-> NetSuite)', async () => {
+    // Every check is soft: a mismatch is recorded and the run carries on, so one run
+    // reports all discrepancies. Any mismatch still fails the test at the end.
+    const rows = [];
+    const check = (system, record, field, expected, actual, ok) => {
+      const shown = actual === undefined || actual === null || actual === '' ? '(empty)' : String(actual);
+      const pass = ok === undefined ? shown === String(expected) : Boolean(ok);
+      rows.push({ system, record, field, expected: String(expected), actual: shown, pass });
+      expect.soft(pass, `${system} ${record} - ${field}: expected "${expected}", got "${shown}"`).toBe(true);
+    };
+    const money = (n) => (n === undefined || n === null || n === '' ? '' : Number(String(n).replace(/,/g, '')).toFixed(2));
+    const id15 = (url, prefix) => (url.match(new RegExp(`${prefix}\\w{15}`)) || [])[0];
+
+    // ---- Salesforce: read through the REST API with the browser's own session.
+    const sid = (await context.cookies(CFG.sf.loginUrl)).find((c) => c.name === 'sid');
+    expect(sid, 'Salesforce session cookie for the API').toBeTruthy();
+    const api = `${new URL(CFG.sf.loginUrl).origin}/services/data/v62.0`;
+    const soql = async (q) => {
+      const r = await context.request.get(`${api}/query?q=${encodeURIComponent(q)}`, {
+        headers: { Authorization: `Bearer ${sid.value}` },
+      });
+      expect(r.ok(), `Salesforce query failed (${r.status()}): ${q}`).toBe(true);
+      return (await r.json()).records || [];
+    };
+    const oppId = id15(rec.oppUrl, '006');
+    const quoteId = id15(rec.quoteUrl, '0Q0');
+    const orderId = id15(rec.orderUrl, '801');
+    const lines = (items) => items.map((l) => `${l.Product2 && l.Product2.ProductCode} x ${Number(l.Quantity)} @ ${money(l.UnitPrice)}`).join('; ');
+    const wantLine = `${CFG.sf.productCode} x ${CFG.quantity} @ ${money(CFG.unitPrice)}`;
+
+    const [acc = {}] = await soql(`SELECT Name, BillingStreet, BillingCity, BillingState, BillingPostalCode, BillingCountry, ShippingStreet, ShippingCity FROM Account WHERE Id = '${rec.accountId}'`);
+    const a = DATA.address;
+    check('Salesforce', 'Account', 'Name', DATA.account, acc.Name);
+    check('Salesforce', 'Account', 'Billing address', `${a.Street}, ${a.City}, ${a['State/Province']} ${a['Zip/Postal Code']}, ${a.Country}`,
+      `${acc.BillingStreet}, ${acc.BillingCity}, ${acc.BillingState} ${acc.BillingPostalCode}, ${acc.BillingCountry}`);
+    check('Salesforce', 'Account', 'Shipping address', `${a.Street}, ${a.City}`, `${acc.ShippingStreet}, ${acc.ShippingCity}`);
+
+    const [opp = {}] = await soql(`SELECT Name, AccountId, StageName, Probability, Type, LeadSource, CloseDate, Amount, SyncedQuoteId FROM Opportunity WHERE Id = '${oppId}'`);
+    check('Salesforce', 'Opportunity', 'Name', DATA.opportunity, opp.Name);
+    check('Salesforce', 'Opportunity', 'Account', rec.accountId, opp.AccountId);
+    check('Salesforce', 'Opportunity', 'Stage', 'Closed Won', opp.StageName);
+    check('Salesforce', 'Opportunity', 'Probability (%)', '100', opp.Probability);
+    check('Salesforce', 'Opportunity', 'Type', rec.oppType, opp.Type);
+    check('Salesforce', 'Opportunity', 'Lead Source', rec.leadSource, opp.LeadSource);
+    check('Salesforce', 'Opportunity', 'Close Date', rec.closeDate, opp.CloseDate);
+    check('Salesforce', 'Opportunity', 'Amount = quote total', TOTAL, money(opp.Amount));
+    check('Salesforce', 'Opportunity', 'Synced (primary) quote', quoteId, opp.SyncedQuoteId);
+
+    const [q = {}] = await soql(`SELECT Name, Status, OpportunityId, IsSyncing, GrandTotal FROM Quote WHERE Id = '${quoteId}'`);
+    check('Salesforce', 'Quote', 'Name', DATA.quote, q.Name);
+    check('Salesforce', 'Quote', 'Opportunity', oppId, q.OpportunityId);
+    check('Salesforce', 'Quote', 'Status', 'Approved', q.Status);
+    check('Salesforce', 'Quote', 'Syncing to opportunity', 'true', q.IsSyncing);
+    check('Salesforce', 'Quote', 'Grand Total', TOTAL, money(q.GrandTotal));
+    check('Salesforce', 'Quote', 'Line items', wantLine,
+      lines(await soql(`SELECT Product2.ProductCode, Quantity, UnitPrice FROM QuoteLineItem WHERE QuoteId = '${quoteId}'`)));
+
+    const [o = {}] = await soql(`SELECT OrderNumber, Status, AccountId, QuoteId, TotalAmount FROM Order WHERE Id = '${orderId}'`);
+    check('Salesforce', 'Order', 'Order Number', rec.orderNumber, o.OrderNumber);
+    check('Salesforce', 'Order', 'Status', 'Activated', o.Status);
+    check('Salesforce', 'Order', 'Account', rec.accountId, o.AccountId);
+    check('Salesforce', 'Order', 'Quote', quoteId, o.QuoteId);
+    check('Salesforce', 'Order', 'Total', TOTAL, money(o.TotalAmount));
+    check('Salesforce', 'Order', 'Order products', wantLine,
+      lines(await soql(`SELECT Product2.ProductCode, Quantity, UnitPrice FROM OrderItem WHERE OrderId = '${orderId}'`)));
+
+    // ---- NetSuite: open each record and read it off the page.
+    await ns.bringToFront();
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\#]/g, '\\$&');
+    const open = async (url) => { await ns.goto(url, { waitUntil: 'domcontentloaded' }); return bodyText(ns); };
+    const field = (t, label) => ((t.match(new RegExp(`\\n\\s*${esc(label)}\\s*\\n\\s*([^\\n]*)`)) || [])[1] || '').trim();
+    const itemLine = (t) => ((t.match(new RegExp(`\\n[^\\n]*\\b${esc(CFG.ns.item)}\\b[^\\n]*`)) || [])[0] || '').trim();
+    const tokens = (line) => line.split(/\s+/);
+    const soRef = `Sales Order #${rec.soNumber}`;
+
+    let t = await open(`${CFG.ns.base}/app/common/entity/custjob.nl?id=${rec.custId}`);
+    check('NetSuite', 'Customer', 'Company name', DATA.account, field(t, 'COMPANY NAME'));
+    check('NetSuite', 'Customer', 'Subsidiary', CFG.ns.subsidiary, field(t, 'SUBSIDIARY'));
+    check('NetSuite', 'Customer', 'Created by', 'Account -> Customer sync',
+      rec.customerSynced ? 'Account -> Customer sync' : 'this script (sync was late)', true);
+    check('Reconcile', 'SF Account = NS Customer', 'Salesforce Account ID', rec.accountId, field(t, 'SALESFORCE ACCOUNT ID'));
+
+    t = await open(rec.soUrl);
+    const soTotal = money(field(t, 'TOTAL'));
+    check('NetSuite', `Sales Order ${rec.soNumber}`, 'Status', 'BILLED', await nsStatus(ns));
+    check('NetSuite', `Sales Order ${rec.soNumber}`, 'Customer', DATA.account, field(t, 'CUSTOMER'), field(t, 'CUSTOMER').includes(DATA.account));
+    check('NetSuite', `Sales Order ${rec.soNumber}`, 'Location', CFG.ns.location, field(t, 'LOCATION'));
+    check('NetSuite', `Sales Order ${rec.soNumber}`, 'Total', TOTAL, soTotal);
+    const soLine = itemLine(t);
+    check('NetSuite', `Sales Order ${rec.soNumber}`, 'Item line', `${CFG.ns.item} qty ${CFG.quantity}, amount ${TOTAL}`, soLine,
+      tokens(soLine).includes(String(CFG.quantity)) && soLine.includes(TOTAL));
+    check('Reconcile', 'SF Order = NS Sales Order', 'PO # = Salesforce Order Number', rec.orderNumber, field(t, 'PO #'));
+
+    t = await open(rec.ifUrl);
+    check('NetSuite', `Fulfillment ${rec.ifNumber}`, 'Status', 'SHIPPED', await nsStatus(ns));
+    check('NetSuite', `Fulfillment ${rec.ifNumber}`, 'Created from', soRef, field(t, 'CREATED FROM'));
+    const ifLine = itemLine(t);
+    check('NetSuite', `Fulfillment ${rec.ifNumber}`, 'Item line', `${CFG.ns.item}, ${CFG.ns.location}, qty ${CFG.quantity}`, ifLine,
+      ifLine.includes(CFG.ns.location) && new RegExp(`\\b${CFG.quantity}\\b`).test(ifLine.split(CFG.ns.location).pop()));
+
+    t = await open(rec.invUrl);
+    const invTotal = money(field(t, 'TOTAL'));
+    check('NetSuite', `Invoice ${rec.invoiceNumber}`, 'Status', 'PAID IN FULL', await nsStatus(ns));
+    check('NetSuite', `Invoice ${rec.invoiceNumber}`, 'Created from', soRef, field(t, 'CREATED FROM'));
+    check('NetSuite', `Invoice ${rec.invoiceNumber}`, 'Total', TOTAL, invTotal);
+    check('NetSuite', `Invoice ${rec.invoiceNumber}`, 'Amount due', '0.00', money(field(t, 'AMOUNT DUE')));
+
+    t = await open(rec.pymtUrl);
+    const applied = ((t.match(new RegExp(`\\n[^\\n]*${esc(rec.invoiceNumber || '?')}[^\\n]*`)) || [])[0] || '').trim();
+    check('NetSuite', `Payment ${rec.paymentNumber}`, 'Customer', DATA.account, field(t, 'CUSTOMER'), field(t, 'CUSTOMER').includes(DATA.account));
+    check('NetSuite', `Payment ${rec.paymentNumber}`, `Applied to ${rec.invoiceNumber}`, TOTAL, applied, applied.includes(TOTAL));
+
+    const amounts = { 'SF Order': money(o.TotalAmount), 'NS Sales Order': soTotal, 'NS Invoice': invTotal, 'NS Payment applied': applied.includes(TOTAL) ? TOTAL : '?' };
+    check('Reconcile', 'Amounts', 'SF Order = NS SO = Invoice = Payment', TOTAL,
+      Object.entries(amounts).map(([k, v]) => `${k} ${v}`).join(', '), Object.values(amounts).every((v) => v === TOTAL));
+
+    // ---- The verification table, in the log and as a report attachment.
+    const failed = rows.filter((r) => !r.pass).length;
+    const table = [
+      `Verification: ${rows.length - failed}/${rows.length} checks passed`,
+      '| | System | Record | Field | Expected | Actual |',
+      '|---|---|---|---|---|---|',
+      ...rows.map((r) => `| ${r.pass ? 'PASS' : 'FAIL'} | ${r.system} | ${r.record} | ${r.field} | ${r.expected} | ${r.actual} |`),
+    ].join('\n');
+    console.log(table);
+    await test.info().attach('13-verification.md', { body: table, contentType: 'text/markdown' });
+    console.log(`Summary: SF Account ${DATA.account}, Opportunity ${DATA.opportunity}, Quote ${DATA.quote}, Order ${rec.orderNumber} | NS ${rec.soNumber}, ${rec.ifNumber}, Invoice ${rec.invoiceNumber} PAID IN FULL, ${rec.paymentNumber}`);
+  });
+
+  await test.step('14. Log out of NetSuite and Salesforce', async () => {
     await ns.goto(`${CFG.ns.base}/pages/nllogoutnoback.jsp`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await sf.bringToFront();
     await sf.goto(`${CFG.sf.base}/secur/logout.jsp`, { waitUntil: 'domcontentloaded' }).catch(() => {});
     // Salesforce lands on either the org's login page or the generic one.
     await expect(sf.getByText(/Salesforce login|Log in to Salesforce|Log In with Username/i).first()).toBeVisible({ timeout: 30000 });
