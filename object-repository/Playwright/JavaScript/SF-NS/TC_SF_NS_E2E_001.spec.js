@@ -400,8 +400,10 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
     note(`Not available in this org: there is no Salesforce Order -> NetSuite Sales Order sync (no sync-status or NetSuite Sales Order ID fields on Order). The script creates the Sales Order in NetSuite with PO # = Salesforce Order ${rec.orderNumber}.`);
   });
 
-  const ns = await context.newPage();
-  ns.on('dialog', (d) => { console.log(`dialog: ${d.message()}`); d.accept().catch(() => {}); });
+  // NetSuite runs in the same tab as Salesforce: Playwright records one video per tab and
+  // Execute shows one video per test, so a single tab gives one continuous video of the
+  // whole flow. (The test case opens NetSuite in a new tab; nothing else changes.)
+  const ns = sf;
 
   await test.step('8. NetSuite: find the synced Customer and enter the Sales Order', async () => {
     await nsLogin(ns);
@@ -573,7 +575,6 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
   });
 
   await test.step('12. Status sync back to Salesforce', async () => {
-    await sf.bringToFront();
     await sf.goto(rec.accountUrl, { waitUntil: 'domcontentloaded' });
     await expect(sf.getByText(DATA.account).first()).toBeVisible({ timeout: 45000 });
     await sf.reload({ waitUntil: 'domcontentloaded' });
@@ -649,7 +650,6 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
       lines(await soql(`SELECT Product2.ProductCode, Quantity, UnitPrice FROM OrderItem WHERE OrderId = '${orderId}'`)));
 
     // ---- NetSuite: open each record and read it off the page.
-    await ns.bringToFront();
     const esc = (x) => x.replace(/[.*+?^${}()|[\]\\#]/g, '\\$&');
     const open = async (url) => { await ns.goto(url, { waitUntil: 'domcontentloaded' }); return bodyText(ns); };
     const field = (t, label) => ((t.match(new RegExp(`\\n\\s*${esc(label)}\\s*\\n\\s*([^\\n]*)`)) || [])[1] || '').trim();
@@ -713,7 +713,6 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page,
 
   await test.step('14. Log out of NetSuite and Salesforce', async () => {
     await ns.goto(`${CFG.ns.base}/pages/nllogoutnoback.jsp`, { waitUntil: 'domcontentloaded' }).catch(() => {});
-    await sf.bringToFront();
     await sf.goto(`${CFG.sf.base}/secur/logout.jsp`, { waitUntil: 'domcontentloaded' }).catch(() => {});
     // Salesforce lands on either the org's login page or the generic one.
     await expect(sf.getByText(/Salesforce login|Log in to Salesforce|Log In with Username/i).first()).toBeVisible({ timeout: 30000 });
