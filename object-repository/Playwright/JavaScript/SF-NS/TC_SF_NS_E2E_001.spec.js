@@ -16,10 +16,15 @@
 //   * The Salesforce product (SP-000370) is not an item in NetSuite; the NetSuite line uses
 //     item GROMMET (inventory at 3PL Shipping WH (US)) at the same quantity and price.
 //
-// Credentials are NOT stored in this file. Set them as environment variables on the executor
-// host and list the names in EXECUTOR_ENV_PASSTHROUGH (the executor strips password-like
-// variables from runs otherwise):
-//   O2C_SF_USERNAME, O2C_SF_PASSWORD, O2C_NS_EMAIL, O2C_NS_PASSWORD, O2C_NS_SECURITY_ANSWER
+// Logins. No credentials are stored in this file.
+//   1. Xenon's Execute agent signs in BEFORE the script runs, using the project's active
+//      environments (Settings -> Configurations), and hands the script that session. The
+//      script uses it when it is there and skips the login page.
+//   2. Otherwise the script signs in itself with these executor environment variables
+//      (list the names in EXECUTOR_ENV_PASSTHROUGH, or the executor strips them):
+//        O2C_SF_USERNAME, O2C_SF_PASSWORD, O2C_NS_EMAIL, O2C_NS_PASSWORD, O2C_NS_SECURITY_ANSWER
+//   The Salesforce org (ja1793614781137) has SOAP API login disabled, so Execute cannot
+//   pre-sign-in to Salesforce there and the script always uses route 2 for Salesforce.
 const { test, expect } = require('@playwright/test');
 
 // Fail a missing element in under a minute instead of spending the whole run on it.
@@ -176,7 +181,20 @@ async function nsPickDropdown(page, inputSelector, optionText) {
   await page.locator('.dropdownDiv div').filter({ hasText: new RegExp(`^${optionText.replace(/[()]/g, '\\$&')}$`) }).first().click();
 }
 
+const requireEnv = (...names) => {
+  const missing = names.filter((k) => !process.env[k]);
+  expect(missing, `No session from the project configuration, and these executor env vars are not set (add them to EXECUTOR_ENV_PASSTHROUGH too): ${missing.join(', ')}`).toEqual([]);
+};
+
 async function nsLogin(page) {
+  // Session Execute opened from the project's NetSuite environment (Configurations).
+  await page.goto(`${CFG.ns.base}/app/center/card.nl`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+  if (/\.app\.netsuite\.com\/app\//.test(page.url()) && !/\/app\/login\//.test(page.url())) {
+    console.log('NetSuite: using the session Execute signed in with from the project configuration.');
+    return;
+  }
+  console.log('NetSuite: no project session; signing in with the executor credentials.');
+  requireEnv('O2C_NS_EMAIL', 'O2C_NS_PASSWORD', 'O2C_NS_SECURITY_ANSWER');
   await page.goto(CFG.ns.loginUrl, { waitUntil: 'domcontentloaded' });
   await page.locator('#email, input[name="email"]').first().fill(CFG.ns.email);
   await page.locator('#password, input[name="password"]').first().fill(CFG.ns.password);
@@ -202,18 +220,23 @@ async function nsLogin(page) {
 // ---------------------------------------------------------------- the test
 test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page, context }) => {
   test.setTimeout(9.5 * 60 * 1000);
-  const missing = ['O2C_SF_USERNAME', 'O2C_SF_PASSWORD', 'O2C_NS_EMAIL', 'O2C_NS_PASSWORD', 'O2C_NS_SECURITY_ANSWER']
-    .filter((k) => !process.env[k]);
-  expect(missing, `Set these env vars on the executor (and in EXECUTOR_ENV_PASSTHROUGH): ${missing.join(', ')}`).toEqual([]);
   const started = Date.now();
-  // A project-level saved session (another org) must not leak into these logins.
-  await context.clearCookies();
+  // Keep any session Execute injected from the project configuration (see the header).
   page.on('dialog', (d) => { console.log(`dialog: ${d.message()}`); d.accept().catch(() => {}); });
 
   const sf = page;
   const rec = {};
 
   await test.step('1. Log in to Salesforce', async () => {
+    // Session Execute opened from the project's Salesforce environment, if it could.
+    await sf.goto(`${CFG.sf.base}/lightning/page/home`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    if (await appears(sf.getByRole('button', { name: 'App Launcher' }), 20000)) {
+      console.log('Salesforce: using the session Execute signed in with from the project configuration.');
+      await snap(sf, '01-salesforce-home');
+      return;
+    }
+    console.log('Salesforce: no project session; signing in with the executor credentials.');
+    requireEnv('O2C_SF_USERNAME', 'O2C_SF_PASSWORD');
     await sf.goto(CFG.sf.loginUrl, { waitUntil: 'domcontentloaded' });
     const user = sf.getByRole('textbox', { name: 'Username' });
     await user.fill(CFG.sf.username);
