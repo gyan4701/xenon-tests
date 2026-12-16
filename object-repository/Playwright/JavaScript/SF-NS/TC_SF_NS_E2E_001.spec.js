@@ -252,7 +252,11 @@ async function nsLogin(page) {
 }
 
 // ---------------------------------------------------------------- the test
-test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', async ({ page, context }) => {
+// Zephyr: this script is test case SCI-T19 (story SCI-28). Xenon's Execute agent reads
+// the annotation and reports the result to the suite's Zephyr test cycle.
+test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
+  annotation: { type: 'zephyr', description: 'SCI-T19' },
+}, async ({ page, context }) => {
   test.setTimeout(CFG.testTimeoutMs);
   const started = Date.now();
   // Keep any session Execute injected from the project configuration (see the header).
