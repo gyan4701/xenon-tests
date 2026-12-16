@@ -105,22 +105,26 @@ test('TC_SF_LEAD_SELF_HEAL — Create a Lead (self-heal demo: broken "New" locat
 
   // 6. Save and verify on the record page
   await form.getByRole('button', { name: 'Save', exact: true }).click();
-  // This org's Lead duplicate rule only WARNS: a Lead that looks like an earlier test
-  // Lead gets "Similar Records Exist" on the first Save, and a second Save goes through.
+  // This org's Lead duplicate rule only WARNS: once earlier test Leads exist, Save shows a
+  // "Similar Records Exist" dialog instead of saving, and saving again goes through. The
+  // dialog also hides the form's accessible name, so close it and use the page's Save.
   const saved = /\/lightning\/r\/(?:Lead\/)?00Q\w+\/view/;
-  const similar = page.getByText('Similar Records Exist');
-  const outcome = await Promise.race([
-    page.waitForURL(saved, { timeout: 60000, waitUntil: 'commit' }).then(() => 'saved'),
-    similar.waitFor({ state: 'visible', timeout: 60000 }).then(() => 'similar'),
-  ]).catch(() => 'timeout');
-  if (outcome === 'similar' && !saved.test(page.url())) {
-    test.info().annotations.push({ type: 'note', description: 'Salesforce warned "Similar Records Exist" (duplicate rule, alert only); saved again.' });
-    // The warning is a dialog of its own, and while it is open the form dialog loses its
-    // accessible name: close it, then use the one Save button on the page.
-    await page.getByRole('button', { name: 'Close error dialog' }).click().catch(() => {});
-    await page.getByRole('button', { name: 'Save', exact: true }).filter({ visible: true }).last().click();
+  const similar = page.getByRole('dialog', { name: 'Similar Records Exist', exact: true });
+  let warned = false;
+  for (let i = 0; i < 90 && !saved.test(page.url()); i++) {
+    if (await similar.first().isVisible().catch(() => false)) {
+      if (!warned) {
+        warned = true;
+        test.info().annotations.push({ type: 'note', description: 'Salesforce warned "Similar Records Exist" (duplicate rule, alert only); saved again.' });
+        console.log('Duplicate warning shown; saving again.');
+      }
+      await page.getByRole('button', { name: 'Close error dialog' }).first().click({ timeout: 5000 }).catch(() => {});
+      await page.getByRole('button', { name: 'Save', exact: true }).filter({ visible: true }).last().click({ timeout: 10000 }).catch(() => {});
+      await page.waitForTimeout(3000);
+    }
+    await page.waitForTimeout(1000);
   }
-  await page.waitForURL(saved, { timeout: 60000, waitUntil: 'commit' });
+  await page.waitForURL(saved, { timeout: 30000, waitUntil: 'commit' });
   await expect(page.locator('lightning-formatted-name[slot="primaryField"]')).toContainText(LEAD.last, { timeout: 30000 });
   console.log(`Lead created: ${LEAD.first} ${LEAD.last} (${page.url()})`);
   await snap(page, '06-lead-saved');
