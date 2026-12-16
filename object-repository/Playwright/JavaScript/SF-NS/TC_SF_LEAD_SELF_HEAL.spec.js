@@ -105,7 +105,22 @@ test('TC_SF_LEAD_SELF_HEAL — Create a Lead (self-heal demo: broken "New" locat
 
   // 6. Save and verify on the record page
   await form.getByRole('button', { name: 'Save', exact: true }).click();
-  await page.waitForURL(/\/lightning\/r\/(?:Lead\/)?00Q\w+\/view/, { timeout: 60000, waitUntil: 'commit' });
+  // This org's Lead duplicate rule only WARNS: a Lead that looks like an earlier test
+  // Lead gets "Similar Records Exist" on the first Save, and a second Save goes through.
+  const saved = /\/lightning\/r\/(?:Lead\/)?00Q\w+\/view/;
+  const similar = page.getByText('Similar Records Exist');
+  const outcome = await Promise.race([
+    page.waitForURL(saved, { timeout: 60000, waitUntil: 'commit' }).then(() => 'saved'),
+    similar.waitFor({ state: 'visible', timeout: 60000 }).then(() => 'similar'),
+  ]).catch(() => 'timeout');
+  if (outcome === 'similar' && !saved.test(page.url())) {
+    test.info().annotations.push({ type: 'note', description: 'Salesforce warned "Similar Records Exist" (duplicate rule, alert only); saved again.' });
+    // The warning is a dialog of its own, and while it is open the form dialog loses its
+    // accessible name: close it, then use the one Save button on the page.
+    await page.getByRole('button', { name: 'Close error dialog' }).click().catch(() => {});
+    await page.getByRole('button', { name: 'Save', exact: true }).filter({ visible: true }).last().click();
+  }
+  await page.waitForURL(saved, { timeout: 60000, waitUntil: 'commit' });
   await expect(page.locator('lightning-formatted-name[slot="primaryField"]')).toContainText(LEAD.last, { timeout: 30000 });
   console.log(`Lead created: ${LEAD.first} ${LEAD.last} (${page.url()})`);
   await snap(page, '06-lead-saved');
