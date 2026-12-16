@@ -9,12 +9,14 @@
 //   * Picklist values: Account Type "Customer - Direct" does not exist (left blank),
 //     Opportunity Type "New Customer" -> "New Business", Lead Source "Web" -> "Website",
 //     Stage "Prospecting" -> "Qualification". Account has no Payment Terms field.
-//   * Integration: only Account -> NetSuite Customer exists (lands ~4-5 min after the
-//     Opportunity is Closed Won). There is no Order -> Sales Order sync and no status
-//     sync back, so this script creates the Sales Order in NetSuite itself (PO # = the
-//     Salesforce Order Number) and records the sync-back check as not available.
-//   * The Salesforce product (SP-000370) is not an item in NetSuite; the NetSuite line uses
-//     item GROMMET (inventory at 3PL Shipping WH (US)) at the same quantity and price.
+//   * Integration: when the Opportunity is Closed Won, the Salesforce -> NetSuite sync
+//     creates the NetSuite Customer AND a Sales Order from the synced Quote (PO # = the
+//     Quote Number, memo = the Quote name, item SP-000370), about 2-3 minutes later. The
+//     script WAITS for both and works on that same Sales Order: it never creates a
+//     customer or an order of its own, so a late or missing sync fails the test. The sync
+//     leaves the order without a location; the script assigns 3PL Shipping WH (US).
+//   * Sync back: the Salesforce Account gets the NetSuite customer's internal id
+//     (NetSuite_Internal_ID__c). Payment status / balance are not synced back.
 //
 // Logins. No credentials are stored in this file.
 //   1. Xenon's Execute agent signs in BEFORE the script runs, using the project's active
@@ -45,19 +47,19 @@ const CFG = {
     email: process.env.O2C_NS_EMAIL || '',
     password: process.env.O2C_NS_PASSWORD || '',
     securityAnswer: process.env.O2C_NS_SECURITY_ANSWER || '',
-    item: 'GROMMET',
+    item: 'SP-000370', // the synced order's item: the Salesforce product code
     location: '3PL Shipping WH (US)',
     subsidiary: 'Parent Subsidiary',
   },
   quantity: 2,
   unitPrice: 300,
   // Execute allows a run 15 minutes (EXECUTION_RUN_TIMEOUT_S=900); the test gets 14.
-  // The Account -> Customer sync lands 4-5 min after Closed Won, so wait for it as long
-  // as the run allows: everything after the customer (Sales Order -> payment, the
-  // record checks, log out) needs about 5 min, so keep 6 min of the 14 for that.
+  // The sync delivers the Customer and Sales Order ~2-3 min after Closed Won; wait for
+  // them as long as the run allows: everything after (fulfil -> payment, the record
+  // checks, log out) needs about 5 min, so keep 6 min of the 14 for that.
   testTimeoutMs: 14 * 60 * 1000,
-  afterCustomerReserveMs: 6 * 60 * 1000,
-  customerPollMs: 10 * 1000,
+  afterSyncReserveMs: 6 * 60 * 1000,
+  syncPollMs: 10 * 1000,
 };
 
 const STAMP = new Date().toISOString().replace(/\D/g, '').slice(4, 12); // MMDDhhmm (UTC)
@@ -176,15 +178,60 @@ async function nsButton(page, selector) {
   await page.waitForLoadState('domcontentloaded');
 }
 
+// Open a Sales Order in edit mode and wait until NetSuite's form scripts are ready.
+async function nsEdit(page, url) {
+  await page.goto(`${url}&e=T`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => typeof NLInvokeButton === 'function', null, { timeout: 30000 });
+  await page.waitForTimeout(3000);
+}
+
+// Save the record being edited and expect NetSuite's confirmation.
+async function nsSave(page) {
+  await nsButton(page, '#btn_multibutton_submitter');
+  await expect(page.getByText('Transaction successfully Saved')).toBeVisible({ timeout: 30000 });
+}
+
+// Give a Sales Order a warehouse: save the header location, then edit again and re-enter
+// the first line's quantity so that line is committed against the location too.
+async function nsAssignLocation(page, soUrl, location, quantity) {
+  await nsEdit(page, soUrl);
+  // The edit page has more than one location input; the header's is the visible one.
+  await nsPickDropdown(page, page.locator('input[name="inpt_location"]').filter({ visible: true }).first(), location);
+  await page.waitForTimeout(3000);
+  await nsSave(page);
+
+  await nsEdit(page, soUrl);
+  const hdrs = (await page.locator('#item_splits tr').first().locator('td').allInnerTexts()).map((h) => h.trim());
+  await page.locator('#item_splits tr').nth(1).locator('td').nth(hdrs.findIndex((h) => /^QUANTITY/.test(h))).click({ position: { x: 20, y: 10 } });
+  await page.waitForTimeout(1500);
+  const qty = page.locator('#quantity_formattedValue');
+  await qty.fill(String(quantity));
+  await qty.press('Tab');
+  await page.waitForTimeout(2000);
+  await page.locator('#item_addedit').click();
+  await page.waitForTimeout(2000);
+  await nsSave(page);
+}
+
 async function nsStatus(page) {
   const t = await bodyText(page);
   const m = t.match(/\n\s*(?:[A-Z]{2,}[\w-]*\d+|To Be Generated)\s+\d+\s+[^\n]+?\s+(PENDING [A-Z ]+|BILLED|OPEN|PAID IN FULL|PICKED|PACKED|SHIPPED|NOT DEPOSITED|DEPOSITED)\s*\n/);
   return m ? m[1].trim() : '';
 }
 
-async function nsPickDropdown(page, inputSelector, optionText) {
-  await page.locator(inputSelector).first().click();
-  await page.locator('.dropdownDiv div').filter({ hasText: new RegExp(`^${optionText.replace(/[()]/g, '\\$&')}$`) }).first().click();
+// NetSuite attaches a dropdown's handlers a moment after the page loads, so a click can
+// land before the list exists. Click until the list opens, then pick the option.
+async function nsPickDropdown(page, input, optionText) {
+  const field = typeof input === 'string' ? page.locator(input).first() : input;
+  const option = page.locator('.dropdownDiv div').filter({ hasText: new RegExp(`^${optionText.replace(/[()]/g, '\\$&')}$`) }).first();
+  for (let attempt = 1; ; attempt++) {
+    await field.click();
+    if (await option.waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false)) break;
+    if (attempt === 5) throw new Error(`NetSuite dropdown did not offer "${optionText}"`);
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(1500);
+  }
+  await option.click();
 }
 
 // Internal ids of every NetSuite customer with this exact company name (newest first).
@@ -204,15 +251,21 @@ async function nsCustomersFor(page, companyName) {
   }, companyName);
 }
 
-// Delete a NetSuite record (the Delete action sits in a hidden Actions menu).
-async function nsDelete(page, path) {
-  await page.goto(`${CFG.ns.base}${path}&e=T`, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => typeof NLInvokeButton === 'function' && document.getElementById('delete'), null, { timeout: 30000 });
-  await Promise.all([
-    page.waitForNavigation({ timeout: 90000 }).catch(() => {}),
-    page.evaluate(() => NLInvokeButton(getButton('delete'))),
-  ]);
-  await page.waitForLoadState('domcontentloaded');
+// Sales Orders of the customer with this exact company name: [{ id, text }] (newest first).
+async function nsSalesOrdersFor(page, companyName) {
+  await page.goto(`${CFG.ns.base}/app/accounting/transactions/transactionlist.nl?Transaction_TYPE=SalesOrd`, { waitUntil: 'domcontentloaded' });
+  await page.locator('a[href*="salesord.nl?id="]').first().waitFor({ timeout: 30000 }).catch(() => {});
+  return page.evaluate((name) => {
+    const out = [];
+    for (const row of document.querySelectorAll('tr')) {
+      if (row.querySelector('tr')) continue; // only innermost rows
+      const cells = [...row.querySelectorAll('td')].map((td) => td.innerText.trim());
+      if (!cells.some((c) => c === name || c.endsWith(` ${name}`))) continue;
+      const a = row.querySelector('a[href*="salesord.nl?id="]');
+      if (a) out.push({ id: a.getAttribute('href').match(/id=(\d+)/)[1], text: row.innerText.replace(/\s+/g, ' ').trim() });
+    }
+    return out;
+  }, companyName);
 }
 
 const requireEnv = (...names) => {
@@ -381,6 +434,10 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     await expect(sf.getByRole('dialog', { name: 'Sync Quote' })).toBeHidden({ timeout: 30000 });
     const t = await bodyText(sf);
     expect(t, 'Quote status should be Approved').toMatch(/Status\s*\n\s*Approved/);
+    // The sync puts the Quote Number on the NetSuite Sales Order as its PO #.
+    rec.quoteNumber = (t.match(/Quote Number\s*\n\s*(\d+)/) || [])[1];
+    expect(rec.quoteNumber, 'Quote Number on the Quote record').toBeTruthy();
+    console.log(`Salesforce Quote Number: ${rec.quoteNumber}`);
     await snap(sf, '05-quote-approved');
   });
 
@@ -432,98 +489,68 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     await snap(sf, '06b-order-activated');
   });
 
-  await test.step('7. Order sync to NetSuite', async () => {
-    note(`Not available in this org: there is no Salesforce Order -> NetSuite Sales Order sync (no sync-status or NetSuite Sales Order ID fields on Order). The script creates the Sales Order in NetSuite with PO # = Salesforce Order ${rec.orderNumber}.`);
-  });
-
   // NetSuite runs in the same tab as Salesforce: Playwright records one video per tab and
   // Execute shows one video per test, so a single tab gives one continuous video of the
   // whole flow. (The test case opens NetSuite in a new tab; nothing else changes.)
   const ns = sf;
 
-  await test.step('8. NetSuite: find the synced Customer and enter the Sales Order', async () => {
+  await test.step('7. Wait for the Salesforce -> NetSuite sync (Customer + Sales Order)', async () => {
     await nsLogin(ns);
-    // Account -> Customer sync (fires when the Opportunity is Closed Won). The script
-    // must not end up with a second customer for the account, so it waits for the sync
-    // as long as the run allows and creates the customer only when it has just checked
-    // that none exists; if the sync lands while it does that, it keeps the synced one.
+    // Closed Won makes the integration create the NetSuite Customer and, from the synced
+    // Quote, a Sales Order with PO # = the Quote Number. The script never creates either:
+    // it waits for both, and a sync that does not arrive in time fails the test.
     const since = () => `${Math.round((Date.now() - rec.closedWonAt) / 1000)}s since Closed Won`;
-    const deadline = started + CFG.testTimeoutMs - CFG.afterCustomerReserveMs;
-    let ids = await nsCustomersFor(ns, DATA.account);
-    while (!ids.length && Date.now() < deadline) {
-      console.log(`Waiting for the Account -> Customer sync (${since()})...`);
-      await ns.waitForTimeout(CFG.customerPollMs);
-      ids = await nsCustomersFor(ns, DATA.account);
+    const deadline = started + CFG.testTimeoutMs - CFG.afterSyncReserveMs;
+    let custIds = [];
+    let orders = [];
+    for (;;) {
+      custIds = await nsCustomersFor(ns, DATA.account);
+      orders = custIds.length ? await nsSalesOrdersFor(ns, DATA.account) : [];
+      if (custIds.length && orders.length) break;
+      if (Date.now() >= deadline) break;
+      console.log(`Waiting for the sync: customer ${custIds.length ? 'arrived' : 'not yet'}, sales order ${orders.length ? 'arrived' : 'not yet'} (${since()})...`);
+      await ns.waitForTimeout(CFG.syncPollMs);
     }
-    let custId;
-    if (ids.length) {
-      expect(ids, `exactly one NetSuite customer for ${DATA.account} (found ${ids.join(', ')})`).toHaveLength(1);
-      custId = ids[0];
-      console.log(`Customer synced from Salesforce after ~${since()} (internal id ${custId}).`);
-    } else {
-      // Last check right before creating it.
-      ids = await nsCustomersFor(ns, DATA.account);
-      if (ids.length) {
-        custId = ids[0];
-        console.log(`Customer synced from Salesforce at the last check (${since()}, internal id ${custId}).`);
-      } else {
-        await ns.goto(`${CFG.ns.base}/app/common/entity/custjob.nl?stage=CUSTOMER`, { waitUntil: 'domcontentloaded' });
-        await ns.locator('#companyname').fill(DATA.account);
-        await nsPickDropdown(ns, 'input[name="inpt_subsidiary"]', CFG.ns.subsidiary);
-        await ns.locator('#custentity_sf_account_id').fill(rec.accountId);
-        await nsButton(ns, '#btn_multibutton_submitter');
-        custId = ns.url().match(/id=(\d+)/)[1];
-        // Did the sync land while this one was being saved? Then keep the synced one.
-        await ns.waitForTimeout(CFG.customerPollMs);
-        const others = (await nsCustomersFor(ns, DATA.account)).filter((id) => id !== custId);
-        if (others.length) {
-          await nsDelete(ns, `/app/common/entity/custjob.nl?id=${custId}`);
-          console.log(`The sync delivered customer ${others[0]} while the script saved its own (${custId}); deleted the script's copy.`);
-          custId = others[0];
-        } else {
-          rec.customerCreatedByScript = true;
-          note(`The Account -> Customer sync had not delivered the customer ${since()}; after checking that none existed, the script created it in NetSuite (with the Salesforce Account ID).`);
-        }
-      }
-    }
-    Object.assign(rec, { custId, customerSynced: !rec.customerCreatedByScript });
-    await ns.goto(`${CFG.ns.base}/app/common/entity/custjob.nl?id=${custId}`, { waitUntil: 'domcontentloaded' });
+    expect(custIds.length, `The Salesforce -> NetSuite sync did not create customer ${DATA.account} within ${since()}`).toBeGreaterThan(0);
+    expect(custIds, `exactly one NetSuite customer for ${DATA.account} (found ${custIds.join(', ')})`).toHaveLength(1);
+    expect(orders.length, `The sync created customer ${DATA.account} but no Sales Order for Quote ${rec.quoteNumber} within ${since()}`).toBeGreaterThan(0);
+    expect(orders.map((o) => o.text), `exactly one Sales Order for ${DATA.account}: the synced one`).toHaveLength(1);
+    rec.custId = custIds[0];
+    rec.soId = orders[0].id;
+    rec.syncSeconds = Math.round((Date.now() - rec.closedWonAt) / 1000);
+    console.log(`Sync delivered customer ${rec.custId} and Sales Order ${rec.soId} (${since()}).`);
+  });
+
+  await test.step('8. NetSuite: check the synced Customer and Sales Order, assign the warehouse', async () => {
+    await ns.goto(`${CFG.ns.base}/app/common/entity/custjob.nl?id=${rec.custId}`, { waitUntil: 'domcontentloaded' });
     expect(await bodyText(ns), 'Customer should carry the Salesforce Account ID').toMatch(new RegExp(`SALESFORCE ACCOUNT ID\\s*\\n\\s*${rec.accountId}`));
     await snap(ns, '08a-netsuite-customer');
 
-    // Sales Order (the Order sync does not exist, see step 7).
-    await ns.goto(`${CFG.ns.base}/app/accounting/transactions/salesord.nl?entity=${custId}`, { waitUntil: 'domcontentloaded' });
-    await expect(ns.locator('#entity_display, input[name="entity_display"]').first()).toHaveValue(new RegExp(DATA.account), { timeout: 30000 });
-    await ns.locator('#otherrefnum').fill(rec.orderNumber).catch(() => {});
-    await ns.locator('#memo').fill(`Salesforce Order ${rec.orderNumber} / ${DATA.opportunity}`).catch(() => {});
-    const item = ns.locator('#item_item_display');
-    await item.click();
-    await item.pressSequentially(CFG.ns.item, { delay: 40 });
-    await ns.keyboard.press('Tab');
-    await expect(item).toHaveValue(CFG.ns.item, { timeout: 20000 });
-    // the line has resolved once NetSuite fills in the item's availability
-    await expect(ns.locator('#item_splits tr.uir-machine-row-focused')).toContainText(/\d/, { timeout: 20000 });
-    const line = ns.locator('#item_splits tr.uir-machine-row-focused');
-    const hdrs = (await ns.locator('#item_splits tr').first().locator('td').allInnerTexts()).map((h) => h.trim());
-    await line.locator('td').nth(hdrs.findIndex((h) => /^QUANTITY/.test(h))).click({ position: { x: 20, y: 10 } });
-    await ns.locator('#quantity_formattedValue').fill(String(CFG.quantity));
-    await ns.keyboard.press('Tab');
-    await line.locator('td').nth(hdrs.findIndex((h) => /SALES ORDER\s*RATE/.test(h))).click({ position: { x: 20, y: 10 } });
-    await ns.locator('#rate_formattedValue').fill(String(CFG.unitPrice));
-    await ns.keyboard.press('Tab');
-    await expect(ns.locator('#amount')).toHaveValue(TOTAL, { timeout: 10000 });
-    await ns.locator('#item_addedit').click();
-    await nsPickDropdown(ns, 'input[name="inpt_location"]', CFG.ns.location);
-    note(`NetSuite line uses item ${CFG.ns.item} (Salesforce product ${CFG.sf.productCode} has no NetSuite item): qty ${CFG.quantity} x ${CFG.unitPrice} = ${TOTAL}, location ${CFG.ns.location}.`);
-    await nsButton(ns, '#btn_multibutton_submitter');
-    await expect(ns.getByText('Transaction successfully Saved')).toBeVisible({ timeout: 30000 });
-    rec.soUrl = ns.url().replace(/&cmid=.*/, '');
-    if ((await nsStatus(ns)) === 'PENDING APPROVAL') await nsButton(ns, 'input[value="Approve"]');
-    const t = await bodyText(ns);
+    rec.soUrl = `${CFG.ns.base}/app/accounting/transactions/salesord.nl?id=${rec.soId}`;
+    await ns.goto(rec.soUrl, { waitUntil: 'domcontentloaded' });
+    let t = await bodyText(ns);
+    const fieldOf = (label) => ((t.match(new RegExp(`\\n\\s*${label}\\s*\\n\\s*([^\\n]*)`)) || [])[1] || '').trim();
     rec.soNumber = (t.match(/\n\s*(SO\d+)\s+\d+\s/) || [])[1];
+    expect(fieldOf('PO #'), 'synced Sales Order PO # = Salesforce Quote Number').toBe(rec.quoteNumber);
+    expect(fieldOf('MEMO'), 'synced Sales Order memo = Salesforce Quote name').toBe(DATA.quote);
+    expect(t, 'synced Sales Order customer').toContain(DATA.account);
+    expect(t, `synced Sales Order item ${CFG.ns.item}`).toContain(CFG.ns.item);
+    expect(t, `synced Sales Order total ${TOTAL}`).toMatch(new RegExp(`TOTAL\\s*\\n\\s*${TOTAL.replace('.', '\\.')}`));
+    if ((await nsStatus(ns)) === 'PENDING APPROVAL') await nsButton(ns, 'input[value="Approve"]');
+
+    // The sync leaves the order without a location, so nothing is committed to ship.
+    // Assign the warehouse on THIS order in two saves: first the header location, then
+    // re-enter the line's quantity so the existing line takes that location too.
+    // (Doing both in one edit leaves NetSuite busy sourcing the location, and it then
+    // ignores the line commit and the Save without any message.)
+    if (!fieldOf('LOCATION') || /^DATE$/.test(fieldOf('LOCATION'))) {
+      await nsAssignLocation(ns, rec.soUrl, CFG.ns.location, CFG.quantity);
+      note(`The synced Sales Order had no location; assigned ${CFG.ns.location} on the same order.`);
+    }
+    t = await bodyText(ns);
     expect(await nsStatus(ns)).toBe('PENDING FULFILLMENT');
-    expect(t).toMatch(new RegExp(`TOTAL\\s*\\n\\s*${TOTAL.replace('.', '\\.')}`));
-    console.log(`NetSuite Sales Order ${rec.soNumber}: PENDING FULFILLMENT, total ${TOTAL}`);
+    expect(fieldOf('LOCATION'), 'warehouse on the Sales Order').toBe(CFG.ns.location);
+    console.log(`NetSuite Sales Order ${rec.soNumber} (synced from Quote ${rec.quoteNumber}): PENDING FULFILLMENT, total ${TOTAL}, location ${CFG.ns.location}`);
     await snap(ns, '08b-sales-order');
   });
 
@@ -583,8 +610,9 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     await expect(ns.getByText('GL Impact').first()).toBeVisible({ timeout: 30000 });
     const gl = await bodyText(ns);
     expect(gl, 'AR debit').toMatch(new RegExp(`Accounts Receivable[^\\n]*?\\$${Number(TOTAL).toLocaleString('en-US', { minimumFractionDigits: 2 })}`));
-    expect(gl, 'Revenue credit').toMatch(new RegExp(`Revenue\\s+\\$${Number(TOTAL).toLocaleString('en-US', { minimumFractionDigits: 2 })}`));
-    console.log('GL Impact: AR debit and Revenue credit balance.');
+    // The income account depends on the item: SP-000370 posts to "4000 Sales".
+    expect(gl, 'income (Sales/Revenue) credit').toMatch(new RegExp(`\\b(?:Sales|Revenue)\\s+\\$${Number(TOTAL).toLocaleString('en-US', { minimumFractionDigits: 2 })}`));
+    console.log('GL Impact: AR debit and income (Sales) credit balance.');
     await snap(ns, '10b-gl-impact');
     await ns.goto(rec.soUrl, { waitUntil: 'domcontentloaded' });
     expect(await nsStatus(ns), 'Sales Order after billing').toBe('BILLED');
@@ -626,12 +654,23 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     await snap(ns, '11-invoice-paid-in-full');
   });
 
-  await test.step('12. Status sync back to Salesforce', async () => {
+  await test.step('12. Sync back to Salesforce: the Account carries the NetSuite customer id', async () => {
     await sf.goto(rec.accountUrl, { waitUntil: 'domcontentloaded' });
     await expect(sf.getByText(DATA.account).first()).toBeVisible({ timeout: 45000 });
-    await sf.reload({ waitUntil: 'domcontentloaded' });
-    await expect(sf.getByText(DATA.account).first()).toBeVisible({ timeout: 45000 });
-    note('Not available in this org: the Salesforce Account has no NetSuite Customer ID / balance / paid-status fields and no NetSuite -> Salesforce status sync exists, so step 12 cannot be verified.');
+    // The sync writes the NetSuite customer's internal id to Account.NetSuite_Internal_ID__c
+    // (read through the REST API with the browser's own session: the field need not be on
+    // the page layout).
+    const sid = (await context.cookies(CFG.sf.loginUrl)).find((c) => c.name === 'sid');
+    expect(sid, 'Salesforce session cookie for the API').toBeTruthy();
+    const url = `${new URL(CFG.sf.loginUrl).origin}/services/data/v62.0/sobjects/Account/${rec.accountId}?fields=NetSuite_Internal_ID__c`;
+    await expect
+      .poll(async () => {
+        const r = await context.request.get(url, { headers: { Authorization: `Bearer ${sid.value}` } });
+        return r.ok() ? String((await r.json()).NetSuite_Internal_ID__c || '') : `HTTP ${r.status()}`;
+      }, { message: 'Salesforce Account NetSuite_Internal_ID__c = the synced NetSuite customer', timeout: 90000, intervals: [5000] })
+      .toBe(String(rec.custId));
+    console.log(`Salesforce Account ${DATA.account}: NetSuite_Internal_ID__c = ${rec.custId}`);
+    note('Sync back covers the NetSuite customer id only: payment status and open balance are not synced to the Salesforce Account.');
     await snap(sf, '12-salesforce-account');
   });
 
@@ -665,7 +704,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     const lines = (items) => items.map((l) => `${l.Product2 && l.Product2.ProductCode} x ${Number(l.Quantity)} @ ${money(l.UnitPrice)}`).join('; ');
     const wantLine = `${CFG.sf.productCode} x ${CFG.quantity} @ ${money(CFG.unitPrice)}`;
 
-    const [acc = {}] = await soql(`SELECT Name, BillingStreet, BillingCity, BillingState, BillingPostalCode, BillingCountry, ShippingStreet, ShippingCity FROM Account WHERE Id = '${rec.accountId}'`);
+    const [acc = {}] = await soql(`SELECT Name, BillingStreet, BillingCity, BillingState, BillingPostalCode, BillingCountry, ShippingStreet, ShippingCity, NetSuite_Internal_ID__c FROM Account WHERE Id = '${rec.accountId}'`);
     const a = DATA.address;
     check('Salesforce', 'Account', 'Name', DATA.account, acc.Name);
     check('Salesforce', 'Account', 'Billing address', `${a.Street}, ${a.City}, ${a['State/Province']} ${a['Zip/Postal Code']}, ${a.Country}`,
@@ -683,8 +722,9 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     check('Salesforce', 'Opportunity', 'Amount = quote total', TOTAL, money(opp.Amount));
     check('Salesforce', 'Opportunity', 'Synced (primary) quote', quoteId, opp.SyncedQuoteId);
 
-    const [q = {}] = await soql(`SELECT Name, Status, OpportunityId, IsSyncing, GrandTotal FROM Quote WHERE Id = '${quoteId}'`);
+    const [q = {}] = await soql(`SELECT Name, QuoteNumber, Status, OpportunityId, IsSyncing, GrandTotal FROM Quote WHERE Id = '${quoteId}'`);
     check('Salesforce', 'Quote', 'Name', DATA.quote, q.Name);
+    check('Salesforce', 'Quote', 'Quote Number', rec.quoteNumber, q.QuoteNumber);
     check('Salesforce', 'Quote', 'Opportunity', oppId, q.OpportunityId);
     check('Salesforce', 'Quote', 'Status', 'Approved', q.Status);
     check('Salesforce', 'Quote', 'Syncing to opportunity', 'true', q.IsSyncing);
@@ -712,15 +752,18 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     let t = await open(`${CFG.ns.base}/app/common/entity/custjob.nl?id=${rec.custId}`);
     check('NetSuite', 'Customer', 'Company name', DATA.account, field(t, 'COMPANY NAME'));
     check('NetSuite', 'Customer', 'Subsidiary', CFG.ns.subsidiary, field(t, 'SUBSIDIARY'));
-    check('NetSuite', 'Customer', 'Created by', 'Account -> Customer sync',
-      rec.customerSynced ? 'Account -> Customer sync' : 'this script (sync was late)', true);
     check('Reconcile', 'SF Account = NS Customer', 'Salesforce Account ID', rec.accountId, field(t, 'SALESFORCE ACCOUNT ID'));
-    // One Salesforce Account must map to exactly one NetSuite customer (also catches a sync
-    // that delivered a second customer after the script created one).
+    check('Reconcile', 'SF Account = NS Customer', 'SF Account NetSuite Internal ID (sync back)', rec.custId, acc.NetSuite_Internal_ID__c);
+    // One Salesforce Account must map to exactly one NetSuite customer and, for this one
+    // Closed Won deal, exactly one Sales Order: the synced one (no duplicates).
     const custIds = await nsCustomersFor(ns, DATA.account);
     check('Reconcile', 'SF Account = NS Customer', 'NetSuite customers with this name', `1 (internal id ${rec.custId})`,
       `${custIds.length}${custIds.length ? ` (internal id ${custIds.join(', ')})` : ''}`,
       custIds.length === 1 && custIds[0] === rec.custId);
+    const soIds = (await nsSalesOrdersFor(ns, DATA.account)).map((o) => o.id);
+    check('Reconcile', 'SF Quote = NS Sales Order', 'NetSuite Sales Orders for this customer', `1 (internal id ${rec.soId})`,
+      `${soIds.length}${soIds.length ? ` (internal id ${soIds.join(', ')})` : ''}`,
+      soIds.length === 1 && soIds[0] === rec.soId);
 
     t = await open(rec.soUrl);
     const soTotal = money(field(t, 'TOTAL'));
@@ -731,7 +774,8 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     const soLine = itemLine(t);
     check('NetSuite', `Sales Order ${rec.soNumber}`, 'Item line', `${CFG.ns.item} qty ${CFG.quantity}, amount ${TOTAL}`, soLine,
       tokens(soLine).includes(String(CFG.quantity)) && soLine.includes(TOTAL));
-    check('Reconcile', 'SF Order = NS Sales Order', 'PO # = Salesforce Order Number', rec.orderNumber, field(t, 'PO #'));
+    check('Reconcile', 'SF Quote = NS Sales Order', 'PO # = Salesforce Quote Number', rec.quoteNumber, field(t, 'PO #'));
+    check('Reconcile', 'SF Quote = NS Sales Order', 'Memo = Salesforce Quote name', DATA.quote, field(t, 'MEMO'));
 
     t = await open(rec.ifUrl);
     check('NetSuite', `Fulfillment ${rec.ifNumber}`, 'Status', 'SHIPPED', await nsStatus(ns));
@@ -766,7 +810,7 @@ test('TC_SF_NS_E2E_001 — Salesforce to NetSuite Order-to-Cash', {
     ].join('\n');
     console.log(table);
     await test.info().attach('13-verification.md', { body: table, contentType: 'text/markdown' });
-    console.log(`Summary: SF Account ${DATA.account}, Opportunity ${DATA.opportunity}, Quote ${DATA.quote}, Order ${rec.orderNumber} | NS ${rec.soNumber}, ${rec.ifNumber}, Invoice ${rec.invoiceNumber} PAID IN FULL, ${rec.paymentNumber}`);
+    console.log(`Summary: SF Account ${DATA.account}, Opportunity ${DATA.opportunity}, Quote ${DATA.quote} (#${rec.quoteNumber}), Order ${rec.orderNumber} | NS customer ${rec.custId}, synced ${rec.soNumber} (${rec.syncSeconds}s after Closed Won), ${rec.ifNumber}, Invoice ${rec.invoiceNumber} PAID IN FULL, ${rec.paymentNumber}`);
   });
 
   await test.step('14. Log out of NetSuite and Salesforce', async () => {
