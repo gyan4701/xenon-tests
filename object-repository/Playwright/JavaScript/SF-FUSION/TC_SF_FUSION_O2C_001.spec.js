@@ -402,42 +402,53 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
     });
 
     await step(`9. Oracle Fusion > Order Management | Finance review: release the "${CFG.fusion.hold}"`, async () => {
-      await step('Open Release Hold on order line 1', async () => {
-        await adfSplitArrow(om, om.getByRole('button', { name: 'Apply Hold' }));
-        await om.getByRole('menuitem', { name: 'Release Hold' }).click();
-      });
       // Oracle's ADF page processes each choice on the server; a click that lands while it is
-      // still busy is dropped. So: pick, let the page settle, Tab out to commit the value.
+      // still busy is dropped (the dialog can even close without saving). So: pick, let the
+      // page settle, Tab out to commit the value, and confirm the release with Fusion itself.
       const settle = async () => { await om.waitForTimeout(1500); await om.keyboard.press('Tab'); await om.waitForTimeout(1000); };
-      const holdName = om.getByRole('combobox', { name: 'Hold Name' });
-      await step(`Select Hold Name = ${CFG.fusion.hold}`, async () => {
-        await holdName.click();
-        await om.getByText(CFG.fusion.hold, { exact: true }).first().click();
-        await settle();
-      });
-      await step(`Select Release Reason = ${CFG.fusion.releaseReason}`, async () => {
-        await om.getByRole('combobox', { name: 'Release Reason' }).click();
-        await om.getByText(CFG.fusion.releaseReason, { exact: true }).first().click();
-        await settle();
-      });
-      await step('Enter the release comment and save', async () => {
-        await om.getByRole('textbox', { name: 'Release Comments' }).fill(`Finance review completed for Salesforce order ${ids.orderNumber}`);
-        await om.waitForTimeout(1000);
-        let closed = false;
-        for (let attempt = 0; attempt < 3 && !closed; attempt++) {
-          await om.getByRole('button', { name: 'Save and Close' }).click();
-          closed = await holdName.waitFor({ state: 'hidden', timeout: 15000 }).then(() => true, () => false);
-        }
-        expect(closed, 'The Release Hold dialog should save and close').toBe(true);
-        await expect(om.getByText(/request is being processed/).first(), 'Fusion should confirm it is processing the release').toBeVisible({ timeout: 30000 });
-        await snap(om, `09 Fusion order ${ids.fusionOrder} hold release submitted`);
-        await om.getByRole('button', { name: 'OK', exact: true }).first().click();
-      });
-      const line = await step('Wait for Fusion to send the line to billing', async () => waitFor(async () => {
+      const lineState = async () => {
         const r = await fusionApi('GET', `/fscmRestApi/resources/latest/salesOrdersForOrderHub/${ids.fusionHeaderId}?expand=lines&onlyData=true&fields=StatusCode;lines:StatusCode,OnHoldFlag,InvoiceInterfacedFlag`);
-        const l = r.json.lines[0];
-        return !l.OnHoldFlag && l.InvoiceInterfacedFlag ? l : null;
-      }, { timeoutMs: 180000 }));
+        return r.json.lines[0];
+      };
+      let line = null;
+      for (let attempt = 1; attempt <= 3 && !line; attempt++) {
+        const suffix = attempt > 1 ? ` (attempt ${attempt}: Fusion did not record the previous release)` : '';
+        await step(`Open Release Hold on order line 1${suffix}`, async () => {
+          await adfSplitArrow(om, om.getByRole('button', { name: 'Apply Hold' }));
+          await om.getByRole('menuitem', { name: 'Release Hold' }).click();
+        });
+        const holdName = om.getByRole('combobox', { name: 'Hold Name' });
+        await step(`Select Hold Name = ${CFG.fusion.hold}`, async () => {
+          await holdName.click();
+          await om.getByText(CFG.fusion.hold, { exact: true }).first().click();
+          await settle();
+        });
+        await step(`Select Release Reason = ${CFG.fusion.releaseReason}`, async () => {
+          await om.getByRole('combobox', { name: 'Release Reason' }).click();
+          await om.getByText(CFG.fusion.releaseReason, { exact: true }).first().click();
+          await settle();
+        });
+        await step('Enter the release comment and save', async () => {
+          await om.getByRole('textbox', { name: 'Release Comments' }).fill(`Finance review completed for Salesforce order ${ids.orderNumber}`);
+          await om.waitForTimeout(1000);
+          for (let click = 0; click < 3; click++) {
+            await om.getByRole('button', { name: 'Save and Close' }).click();
+            if (await holdName.waitFor({ state: 'hidden', timeout: 15000 }).then(() => true, () => false)) break;
+          }
+          await snap(om, `09 Fusion order ${ids.fusionOrder} release saved (attempt ${attempt})`);
+          const ok = om.getByRole('button', { name: 'OK', exact: true });
+          if (await appears(ok, 15000)) await ok.first().click();
+        });
+        line = await step('Check with Fusion that the hold is released and the line went to billing', async () =>
+          waitFor(async () => {
+            const l = await lineState();
+            return !l.OnHoldFlag && l.InvoiceInterfacedFlag ? l : null;
+          }, { timeoutMs: 60000 }));
+        if (!line && attempt < 3) {
+          await om.getByRole('button', { name: 'Refresh' }).click().catch(() => {});
+          await om.waitForTimeout(5000);
+        }
+      }
       expect(line, `Order ${ids.fusionOrder}'s line should be off hold and sent to billing`).toBeTruthy();
       expect(line.StatusCode, 'The line should be Awaiting Billing').toBe('AWAIT_BILLING');
       await om.context().close();
