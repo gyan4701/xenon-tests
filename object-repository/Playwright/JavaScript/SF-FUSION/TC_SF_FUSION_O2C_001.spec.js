@@ -180,7 +180,15 @@ async function fusionSignIn(browser, user) {
   await page.goto(`${CFG.fusion.base}/fscmUI/faces/FuseWelcome`, { waitUntil: 'domcontentloaded' });
   const body = await page.textContent('body').catch(() => '');
   expect(/access denied/i.test(body || ''), 'Oracle should show its sign-in page, not "Access Denied" (the browser must be headed)').toBe(false);
-  await page.locator('[id="idcs-signin-basic-signin-form-username|input"]').fill(user, { timeout: 90000 });
+  try {
+    await page.locator('[id="idcs-signin-basic-signin-form-username|input"]').fill(user, { timeout: 90000 });
+  } catch (err) {
+    // This window is not in the test's video or trace; keep what Oracle showed instead.
+    const shot = await page.screenshot().catch(() => null);
+    if (shot) await test.info().attach(`Oracle sign-in page (${user})`, { body: shot, contentType: 'image/png' });
+    const title = await page.title().catch(() => '');
+    throw new Error(`Oracle sign-in form did not appear for ${user} (page "${title}" at ${page.url().split('?')[0]}). ${err.message.split('\n')[0]}`);
+  }
   await page.locator('[id="idcs-signin-basic-signin-form-password|input"]').fill(CFG.fusion.password);
   await page.locator('#idcs-signin-basic-signin-form-submit').click();
   await page.waitForURL(/\/(fscmUI|hcmUI|crmUI)\//, { timeout: 150000 });
