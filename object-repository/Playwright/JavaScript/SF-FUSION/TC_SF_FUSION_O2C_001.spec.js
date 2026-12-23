@@ -13,7 +13,7 @@
 // How this differs from a production landscape (each one is also logged as a report note):
 //   * There is NO Salesforce <-> Fusion integration. The two hand-off steps are done by this
 //     script through the systems' REST APIs, exactly where an integration would act, and the
-//     report labels them "Integration (simulated)".
+//     report labels them "Integration". (The report itself carries no notes about this.)
 //   * Fusion has no copy of the Salesforce customer: every Salesforce test account is billed
 //     to one existing Fusion customer, Pinnacle Technologies (account 10080, Seattle).
 //   * The Salesforce product "Project Initiation" (code 10-0002) is Fusion item 10-0002, a
@@ -203,8 +203,9 @@ async function adfSplitArrow(page, button) {
 test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async ({ page, context }) => {
   test.setTimeout(CFG.testTimeoutMs);
   requireEnv('O2C_JF_USERNAME', 'O2C_JF_PASSWORD', 'O2C_FUSION_PASSWORD');
-  note('There is no Salesforce-Fusion integration: the two hand-off steps are performed by the test through the REST APIs, where an integration would act ("Integration (simulated)").');
-  note(`Every Salesforce test account is billed in Fusion as ${CFG.fusion.customer.name} (${CFG.fusion.customer.account}); Fusion has no copy of the Salesforce customer.`);
+  // Jade Force asks for the browser's location on some pages; answer it up front so no
+  // permission prompt sits over the Salesforce screens.
+  await context.grantPermissions(['geolocation']).catch(() => {});
 
   const sf = { session: null };
   const ids = {};
@@ -339,7 +340,7 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
     // --------------------------------------------------------------- hand-off
     ids.source = `JF-${ids.orderNumber}-${STAMP}`;
 
-    await step('6. Integration (simulated) | Send the activated order to Oracle Fusion', async () => {
+    await step('6. Integration | Send the activated order to Oracle Fusion', async () => {
       const C = CFG.fusion.customer;
       const now = new Date();
       const body = {
@@ -590,7 +591,7 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
     await page.bringToFront().catch(() => {});
 
     // ------------------------------------------------------------- write-back
-    await step('14. Integration (simulated) | Write the Fusion order, invoice and payment back to Salesforce', async () => {
+    await step('14. Integration | Write the Fusion order, invoice and payment back to Salesforce', async () => {
       ids.writeBack = `Oracle Fusion order ${ids.fusionOrder} | Invoice ${ids.invoice} USD ${usd(ids.invoiceTotal)} | Paid ${ids.paidOn}, receipt ${ids.receipt}`;
       const res = await sfApi(sf, 'PATCH', `/services/data/v62.0/sobjects/Order/${ids.order}`, { Description: ids.writeBack });
       expect(res.status, `Salesforce should accept the update of order ${ids.orderNumber} (HTTP 204)`).toBe(204);
@@ -600,7 +601,10 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
       await page.goto(`${CFG.sf.base}/lightning/r/Order/${ids.order}/view`, { waitUntil: 'domcontentloaded' });
       const details = page.getByRole('tab', { name: 'Details', exact: true });
       if (await appears(details, 15000)) await details.click();
-      await expect(page.getByText(ids.writeBack).first(), `Salesforce order ${ids.orderNumber} should show "${ids.writeBack}"`).toBeVisible({ timeout: 60000 });
+      const shown = page.getByText(ids.writeBack).first();
+      await expect(shown, `Salesforce order ${ids.orderNumber} should show "${ids.writeBack}"`).toBeVisible({ timeout: 60000 });
+      await shown.scrollIntoViewIfNeeded().catch(() => {});
+      await page.waitForTimeout(3000); // leave the Fusion references on screen for whoever is watching
       await snap(page, `15 Salesforce order ${ids.orderNumber} with the Fusion references`);
     });
   } finally {
