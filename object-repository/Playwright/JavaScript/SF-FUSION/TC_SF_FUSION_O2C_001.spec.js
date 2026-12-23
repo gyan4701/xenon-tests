@@ -583,6 +583,12 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
       ids.paidOn = isoDate(new Date());
     });
 
+    // Oracle is done. Close its browser so the Salesforce window is the one on screen again
+    // (a headed run shares one display, and the Fusion window would otherwise cover steps 14-15).
+    await fusionBrowser.close().catch(() => {});
+    fusionBrowser = null;
+    await page.bringToFront().catch(() => {});
+
     // ------------------------------------------------------------- write-back
     await step('14. Integration (simulated) | Write the Fusion order, invoice and payment back to Salesforce', async () => {
       ids.writeBack = `Oracle Fusion order ${ids.fusionOrder} | Invoice ${ids.invoice} USD ${usd(ids.invoiceTotal)} | Paid ${ids.paidOn}, receipt ${ids.receipt}`;
