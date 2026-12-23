@@ -173,7 +173,13 @@ async function sfSaveNew(page, dialog, idPrefix, what) {
 // Fusion -------------------------------------------------------------------
 // Oracle Identity Cloud sign-in in the Fusion browser; returns the signed-in page.
 async function fusionSignIn(browser, user) {
-  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
+  // Start signed out. A context created inside a test inherits the run's session, and when
+  // Execute has signed in to Oracle itself that session is someone else's (it skipped this
+  // sign-in form and left the step waiting for a username box that never came).
+  const ctx = await browser.newContext({
+    ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 },
+    storageState: { cookies: [], origins: [] },
+  });
   const page = await ctx.newPage();
   page.setDefaultTimeout(60000);
   page.setDefaultNavigationTimeout(150000);
