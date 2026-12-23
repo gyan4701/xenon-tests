@@ -95,7 +95,8 @@ const xmlEscape = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').
 
 const requireEnv = (...names) => {
   const missing = names.filter((k) => !process.env[k]);
-  expect(missing, `These executor environment variables are not set (add them to EXECUTOR_ENV_PASSTHROUGH too): ${missing.join(', ')}`).toEqual([]);
+  // A plain check, not an expect: a passing expect would be listed as a step in the report.
+  if (missing.length) throw new Error(`These executor environment variables are not set (add them to EXECUTOR_ENV_PASSTHROUGH too): ${missing.join(', ')}`);
 };
 
 // API calls go through Node's https, not Playwright's request API: Playwright can record
@@ -584,12 +585,6 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
       ids.paidOn = isoDate(new Date());
     });
 
-    // Oracle is done. Close its browser so the Salesforce window is the one on screen again
-    // (a headed run shares one display, and the Fusion window would otherwise cover steps 14-15).
-    await fusionBrowser.close().catch(() => {});
-    fusionBrowser = null;
-    await page.bringToFront().catch(() => {});
-
     // ------------------------------------------------------------- write-back
     await step('14. Integration | Write the Fusion order, invoice and payment back to Salesforce', async () => {
       ids.writeBack = `Oracle Fusion order ${ids.fusionOrder} | Invoice ${ids.invoice} USD ${usd(ids.invoiceTotal)} | Paid ${ids.paidOn}, receipt ${ids.receipt}`;
@@ -598,6 +593,13 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
     });
 
     await step(`15. Salesforce > Order | Confirm order ${ids.orderNumber} shows the Fusion references`, async () => {
+      // Oracle is done. Close its browser so the Salesforce window is the one on screen again
+      // (a headed run shares one display, and the Fusion window would otherwise cover it).
+      await step('Return to the Salesforce window', async () => {
+        await fusionBrowser.close().catch(() => {});
+        fusionBrowser = null;
+        await page.bringToFront().catch(() => {});
+      });
       await page.goto(`${CFG.sf.base}/lightning/r/Order/${ids.order}/view`, { waitUntil: 'domcontentloaded' });
       const details = page.getByRole('tab', { name: 'Details', exact: true });
       if (await appears(details, 15000)) await details.click();
