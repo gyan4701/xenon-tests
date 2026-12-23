@@ -413,6 +413,7 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
         return r.json.lines[0];
       };
       let line = null;
+      let released = null; // screenshot of the first saved release, attached once Fusion confirms it
       for (let attempt = 1; attempt <= 3 && !line; attempt++) {
         const suffix = attempt > 1 ? ` (attempt ${attempt}: Fusion did not record the previous release)` : '';
         await step(`Open Release Hold on order line 1${suffix}`, async () => {
@@ -437,7 +438,7 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
             await om.getByRole('button', { name: 'Save and Close' }).click();
             if (await holdName.waitFor({ state: 'hidden', timeout: 15000 }).then(() => true, () => false)) break;
           }
-          await snap(om, `09 Fusion order ${ids.fusionOrder} release saved (attempt ${attempt})`);
+          if (!released) released = await om.screenshot();
           const ok = om.getByRole('button', { name: 'OK', exact: true });
           if (await appears(ok, 15000)) await ok.first().click();
         });
@@ -445,13 +446,14 @@ test('TC_SF_FUSION_O2C_001 - Salesforce to Oracle Fusion order-to-cash', async (
           waitFor(async () => {
             const l = await lineState();
             return !l.OnHoldFlag && l.InvoiceInterfacedFlag ? l : null;
-          }, { timeoutMs: 60000 }));
+          }, { timeoutMs: attempt === 1 ? 150000 : 60000 })); // Fusion can take 1-2 minutes to process a release
         if (!line && attempt < 3) {
           await om.getByRole('button', { name: 'Refresh' }).click().catch(() => {});
           await om.waitForTimeout(5000);
         }
       }
       expect(line, `Order ${ids.fusionOrder}'s line should be off hold and sent to billing`).toBeTruthy();
+      if (released) await test.info().attach(`09 Fusion order ${ids.fusionOrder} hold released`, { body: released, contentType: 'image/png' });
       expect(line.StatusCode, 'The line should be Awaiting Billing').toBe('AWAIT_BILLING');
       await om.context().close();
     });
